@@ -1,0 +1,64 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Environment variables & secrets
+.env
+.env.local
+
+# Model weights (downloaded locally; do not commit large binaries)
+models/*.pt
+models/*.onnx
+models/*.engine
+models/*.pth
+*.pt
+
+# Outputs & temporary media
+outputs/*
+!outputs/.gitkeep
+sample_videos/*.mp4
+sample_videos/*.avi
+sample_videos/*.mov
+sample_videos/*.mkv
+temp/
+tmp/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Testing & caches
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+logs/
+*.log
