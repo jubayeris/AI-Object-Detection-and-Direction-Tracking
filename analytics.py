@@ -6,7 +6,7 @@ import math
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -96,20 +96,44 @@ class ActivityLogEntry:
 class AnalyticsEngine:
     """Aggregates real-time detection, tracking, direction, and counting telemetry."""
 
-    def __init__(self, max_timeline_points: int = 5000, max_activity_log: int = 100) -> None:
-        self._max_timeline_points = max_timeline_points
-        self._max_activity_log = max_activity_log
+    def __init__(
+        self,
+        max_timeline_points: int = 5000,
+        max_activity_log: int = 100,
+        max_crossing_events: int = 5000,
+        max_tracks: int = 5000,
+    ) -> None:
+        self._max_timeline_points = max(1, int(max_timeline_points))
+        self._max_activity_log = max(1, int(max_activity_log))
+        self._max_crossing_events = max(1, int(max_crossing_events))
+        self._max_tracks = max(1, int(max_tracks))
         self.reset()
 
     def reset(self) -> None:
         self._tracks: Dict[int, TrackSummary] = {}
         self._timeline: Deque[FrameAnalyticsSnapshot] = deque(maxlen=self._max_timeline_points)
         self._activity_log: Deque[ActivityLogEntry] = deque(maxlen=self._max_activity_log)
-        self._crossing_events: List[CrossingEvent] = []
+        self._crossing_events: Deque[CrossingEvent] = deque(maxlen=self._max_crossing_events)
         self._line_stats: Dict[str, LineCounterStats] = {}
         self._total_detections: int = 0
+        self._total_unique_objects: int = 0
+        self._total_unique_people: int = 0
+        self._total_unique_vehicles: int = 0
+        self._cumulative_class_counts: Counter = Counter()
         self._cumulative_direction_obs: Counter = Counter({d: 0 for d in ALL_DIRECTIONS})
         self._latest_snapshot: Optional[FrameAnalyticsSnapshot] = None
+
+    def _evict_oldest_tracks(self, protected_ids: set[int]) -> None:
+        """Keep track summary dictionary bounded without evicting active or recoverable tracks."""
+        overflow = len(self._tracks) - self._max_tracks
+        if overflow <= 0:
+            return
+        candidates = sorted(
+            (s for tid, s in self._tracks.items() if tid not in protected_ids),
+            key=lambda s: (s.last_seen_frame, s.track_id),
+        )
+        for summary in candidates[:overflow]:
+            del self._tracks[summary.track_id]
 
     def update(
         self,
@@ -122,6 +146,7 @@ class AnalyticsEngine:
         fps: float,
         device_label: str,
         raw_detection_count: Optional[int] = None,
+        retained_track_ids: Optional[Iterable[int]] = None,
     ) -> FrameAnalyticsSnapshot:
         """Ingest one processed frame's outputs and update all analytics structures."""
         self._total_detections += (
@@ -162,6 +187,12 @@ class AnalyticsEngine:
                     last_direction=d_label,
                 )
                 self._tracks[trk.track_id] = summary
+                self._total_unique_objects += 1
+                self._cumulative_class_counts[trk.class_name] += 1
+                if trk.class_name in PERSON_CLASSES:
+                    self._total_unique_people += 1
+                elif trk.class_name in VEHICLE_CLASSES:
+                    self._total_unique_vehicles += 1
                 self._activity_log.appendleft(
                     ActivityLogEntry(
                         timestamp_sec=round(timestamp_sec, 2),
@@ -170,6 +201,21 @@ class AnalyticsEngine:
                         message=f"Tracked #{trk.track_id} ({trk.class_name}) entered scene",
                     )
                 )
+            elif summary.class_name != trk.class_name:
+                old_cls = summary.class_name
+                if self._cumulative_class_counts[old_cls] > 0:
+                    self._cumulative_class_counts[old_cls] -= 1
+                    if self._cumulative_class_counts[old_cls] == 0:
+                        del self._cumulative_class_counts[old_cls]
+                self._cumulative_class_counts[trk.class_name] += 1
+                if old_cls in PERSON_CLASSES and trk.class_name not in PERSON_CLASSES:
+                    self._total_unique_people = max(0, self._total_unique_people - 1)
+                elif old_cls not in PERSON_CLASSES and trk.class_name in PERSON_CLASSES:
+                    self._total_unique_people += 1
+                if old_cls in VEHICLE_CLASSES and trk.class_name not in VEHICLE_CLASSES:
+                    self._total_unique_vehicles = max(0, self._total_unique_vehicles - 1)
+                elif old_cls not in VEHICLE_CLASSES and trk.class_name in VEHICLE_CLASSES:
+                    self._total_unique_vehicles += 1
 
             if summary.last_center is not None:
                 step_dist = math.hypot(
@@ -203,8 +249,14 @@ class AnalyticsEngine:
                 )
             )
 
-        unique_people = sum(1 for s in self._tracks.values() if s.class_name in PERSON_CLASSES)
-        unique_vehicles = sum(1 for s in self._tracks.values() if s.class_name in VEHICLE_CLASSES)
+        if len(self._tracks) > self._max_tracks:
+            protected = {t.track_id for t in tracks}
+            if retained_track_ids is not None:
+                protected.update(retained_track_ids)
+            self._evict_oldest_tracks(protected)
+
+        unique_people = self._total_unique_people
+        unique_vehicles = self._total_unique_vehicles
         stationary_now = dir_exact_now.get(STATIONARY, 0)
         moving_now = len(tracks) - stationary_now
 
@@ -212,7 +264,7 @@ class AnalyticsEngine:
             frame_index=frame_index,
             timestamp_sec=round(timestamp_sec, 3),
             active_objects=len(tracks),
-            unique_objects=len(self._tracks),
+            unique_objects=self._total_unique_objects,
             active_people=active_people,
             active_vehicles=active_vehicles,
             unique_people=unique_people,
@@ -238,7 +290,7 @@ class AnalyticsEngine:
 
     @property
     def unique_object_count(self) -> int:
-        return len(self._tracks)
+        return self._total_unique_objects
 
     @property
     def latest_snapshot(self) -> Optional[FrameAnalyticsSnapshot]:
@@ -253,9 +305,8 @@ class AnalyticsEngine:
         return self._line_stats
 
     def get_class_distribution(self) -> Dict[str, int]:
-        """Count of unique tracked objects grouped by COCO class."""
-        counts = Counter(s.class_name for s in self._tracks.values())
-        return dict(counts.most_common())
+        """Cumulative count of unique tracked objects grouped by COCO class."""
+        return dict(self._cumulative_class_counts.most_common())
 
     def get_direction_distribution(self, cumulative: bool = True) -> Dict[str, int]:
         """Return distribution across all 9 direction classifications."""

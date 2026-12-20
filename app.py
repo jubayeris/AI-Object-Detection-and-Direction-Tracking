@@ -34,7 +34,26 @@ from utils.performance import (
     get_system_capabilities,
 )
 from utils.sample_generator import generate_demo_video
-from video_processor import VideoPipeline, _SafeVideoWriter
+from utils.security import (
+    ALLOWED_VIDEO_EXTENSIONS,
+    build_safe_upload_path,
+    cleanup_temp_dir,
+    compute_upload_identity,
+    get_safe_extension,
+    sanitize_display_name,
+)
+from utils.session import (
+    consume_live_reset_flag,
+    register_resource,
+    register_temp_dir,
+    request_live_start,
+    request_live_stop,
+    reset_analytics_video_state,
+    should_throttle_metrics_update,
+    unregister_temp_dir,
+)
+from utils.ui_html import activity_item_html, hero_header_html, kpi_card_html
+from video_processor import ManagedVideoReader, VideoPipeline, _SafeVideoWriter
 
 # ---------------------------------------------------------------------------
 # Page Setup & Custom Dark Dashboard Styling
@@ -48,10 +67,8 @@ st.set_page_config(
 
 CUSTOM_CSS = """
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&display=swap');
-
     html, body, [class*="css"] {
-        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+        font-family: 'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
     }
 
     .stApp {
@@ -229,8 +246,32 @@ def _init_session_state() -> None:
         st.session_state.status_text = "Standby — Ready"
     if "live_running" not in st.session_state:
         st.session_state.live_running = False
+    if "live_needs_reset" not in st.session_state:
+        st.session_state.live_needs_reset = False
+    if "live_active_camera_index" not in st.session_state:
+        st.session_state.live_active_camera_index = None
+    if "live_active_camera_spec" not in st.session_state:
+        st.session_state.live_active_camera_spec = None
+    if "live_stream" not in st.session_state:
+        st.session_state.live_stream = None
+    if "live_frame_index" not in st.session_state:
+        st.session_state.live_frame_index = 0
+    if "live_start_time" not in st.session_state:
+        st.session_state.live_start_time = 0.0
     if "cameras_cache" not in st.session_state:
         st.session_state.cameras_cache = None
+    if "settings_last_preset" not in st.session_state:
+        st.session_state.settings_last_preset = "Custom"
+    if "_pending_selected_classes" not in st.session_state:
+        st.session_state._pending_selected_classes = None
+    if "_pending_preset" not in st.session_state:
+        st.session_state._pending_preset = None
+    if "last_seen_upload_id" not in st.session_state:
+        st.session_state.last_seen_upload_id = None
+    if "last_seen_upload_file_id" not in st.session_state:
+        st.session_state.last_seen_upload_file_id = None
+    if "last_page" not in st.session_state:
+        st.session_state.last_page = None
 
     # Video Analysis stateful controls (supports genuine Pause / Resume / Replay)
     video_defaults = {
@@ -244,7 +285,10 @@ def _init_session_state() -> None:
         "video_state": "idle",  # "idle" | "running" | "paused" | "completed"
         "video_last_frame_rgb": None,
         "video_replay_key": 0,
+        "video_replay_autoplay": False,
         "video_temp_dir": None,
+        "video_upload_id": None,
+        "video_reader": None,
         "video_writer": None,
         "video_source_name": None,
     }
@@ -262,13 +306,7 @@ def get_pipeline() -> VideoPipeline:
 
 
 def _kpi_html(label: str, value: str, sub: str = "") -> str:
-    return (
-        f'<div class="kpi-card">'
-        f'<div class="kpi-label">{label}</div>'
-        f'<div class="kpi-value">{value}</div>'
-        f'<div class="kpi-sub">{sub}</div>'
-        f"</div>"
-    )
+    return kpi_card_html(label, value, sub)
 
 
 def _render_header(title: str, subtitle: str) -> None:
@@ -285,20 +323,8 @@ def _render_header(title: str, subtitle: str) -> None:
             else "CPU Mode"
         )
 
-    pill_cls = "pill-gpu" if is_gpu else "pill-cpu"
     st.markdown(
-        f"""
-        <div class="hero-header">
-            <div>
-                <div class="hero-title">{title}</div>
-                <div class="hero-desc">{subtitle}</div>
-            </div>
-            <div style="display:flex; gap:10px; flex-wrap:wrap;">
-                <span class="status-pill {pill_cls}">● {dev_label}</span>
-                <span class="status-pill pill-active">◉ {st.session_state.status_text}</span>
-            </div>
-        </div>
-        """,
+        hero_header_html(title, subtitle, dev_label, st.session_state.status_text, is_gpu),
         unsafe_allow_html=True,
     )
 
@@ -310,6 +336,37 @@ def _close_video_writer() -> None:
             writer.close()
         finally:
             st.session_state.video_writer = None
+
+
+def _close_video_reader() -> None:
+    reader = st.session_state.get("video_reader")
+    if reader is not None:
+        try:
+            reader.close()
+        finally:
+            st.session_state.video_reader = None
+
+
+def _close_video_resources() -> None:
+    _close_video_reader()
+    _close_video_writer()
+
+
+def _cleanup_video_temp_dir(old_dir: Optional[str], active_path: Optional[str] = None) -> None:
+    if not old_dir:
+        return
+    active_paths = [active_path] if active_path else []
+    if cleanup_temp_dir(old_dir, active_paths=active_paths):
+        unregister_temp_dir(old_dir)
+
+
+def _close_live_stream() -> None:
+    stream = st.session_state.get("live_stream")
+    if stream is not None:
+        try:
+            stream.release()
+        finally:
+            st.session_state.live_stream = None
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +418,12 @@ def render_sidebar() -> str:
         if st.button("Reset Session Analytics", use_container_width=True):
             if st.session_state.pipeline is not None:
                 st.session_state.pipeline.reset_session()
+            st.session_state.live_frame_index = 0
+            st.session_state.live_start_time = time.perf_counter()
+            reset_analytics_video_state(
+                st.session_state,
+                close_resources=_close_video_resources,
+            )
             st.session_state.status_text = "Session Reset"
             st.toast("Tracking and analytics session reset.")
             st.rerun()
@@ -455,12 +518,13 @@ def page_overview() -> None:
         events = pipeline.analytics.recent_activity[:10] if pipeline else []
         if events:
             for item in events:
-                cls_extra = "activity-crossing" if item.event_type == "LINE_CROSSING" else ""
                 st.markdown(
-                    f'<div class="activity-item {cls_extra}">'
-                    f'<div class="activity-meta">Frame {item.frame_index} · {item.timestamp_sec:.2f}s · {item.event_type}</div>'
-                    f'<div>{item.message}</div>'
-                    f"</div>",
+                    activity_item_html(
+                        item.frame_index,
+                        item.timestamp_sec,
+                        item.event_type,
+                        item.message,
+                    ),
                     unsafe_allow_html=True,
                 )
         else:
@@ -499,16 +563,12 @@ def page_live_detection() -> None:
                 st.session_state.cameras_cache = list_available_cameras(max_index=4)
 
         cameras = st.session_state.cameras_cache
-        if cameras is None:
-            cameras = list_available_cameras(max_index=3)
-            st.session_state.cameras_cache = cameras
-
         if cameras:
             cam_options = {c.label: c.index for c in cameras}
             selected_label = st.selectbox("Select Camera", list(cam_options.keys()))
             cfg.camera.camera_index = cam_options[selected_label]
         else:
-            st.warning("No active webcam detected. You can specify an index manually or use Video Analysis.")
+            st.caption("Click **Scan Webcams** to auto-detect cameras, or enter an index below.")
             cfg.camera.camera_index = int(
                 st.number_input("Camera Index", min_value=0, max_value=8, value=cfg.camera.camera_index)
             )
@@ -520,11 +580,16 @@ def page_live_detection() -> None:
             stop_btn = st.button("■ Stop Camera", use_container_width=True)
 
         if start_btn:
-            st.session_state.live_running = True
-            st.session_state.status_text = "Live Webcam Active"
+            if st.session_state.video_state in ("running", "paused"):
+                # Closing the video writer invalidates Resume; require a fresh Process Video start
+                st.session_state.video_state = "idle"
+                st.session_state.video_cursor = 0
+                st.session_state.video_output_path = None
+            _close_video_resources()
+            request_live_start(st.session_state, cfg.camera.camera_index)
         if stop_btn:
-            st.session_state.live_running = False
-            st.session_state.status_text = "Camera Stopped"
+            request_live_stop(st.session_state)
+            _close_live_stream()
 
         st.markdown("#### Overlay Options")
         cfg.visualization.show_boxes = st.checkbox("Bounding Boxes & IDs", value=cfg.visualization.show_boxes)
@@ -541,46 +606,69 @@ def page_live_detection() -> None:
             "Virtual Counting Lines", value=cfg.visualization.show_counting_lines
         )
 
+        # Apply overlay updates in place without resetting tracking IDs or reloading the model
+        if st.session_state.pipeline is not None:
+            st.session_state.pipeline.visualizer.update_config(cfg.visualization)
+
         metrics_placeholder = st.empty()
 
     with feed_col:
         frame_placeholder = st.empty()
         if not st.session_state.live_running:
+            _close_live_stream()
             frame_placeholder.info(
                 "Click **Start Camera** to begin real-time detection and movement direction tracking."
             )
             return
 
     pipeline = get_pipeline()
-    pipeline.apply_config(cfg)
-    pipeline.reset_session()
+    camera_spec = (cfg.camera.camera_index, cfg.camera.width, cfg.camera.height, cfg.camera.fps)
+    should_reset = consume_live_reset_flag(st.session_state, camera_spec)
 
-    stream = CameraStream(
-        camera_index=cfg.camera.camera_index,
-        width=cfg.camera.width,
-        height=cfg.camera.height,
-        fps=cfg.camera.fps,
-    )
-    if not stream.open():
-        st.session_state.live_running = False
-        st.session_state.status_text = "Camera Error"
-        frame_placeholder.error(
-            f"Unable to open camera index {cfg.camera.camera_index}. "
-            "Verify that your webcam is connected and not in use by another application."
+    if should_reset:
+        pipeline.apply_config(cfg)
+        pipeline.reset_session()
+        st.session_state.live_frame_index = 0
+        st.session_state.live_start_time = time.perf_counter()
+        _close_live_stream()
+
+    stream: Optional[CameraStream] = st.session_state.live_stream
+    if stream is None or not stream.is_opened:
+        stream = CameraStream(
+            camera_index=cfg.camera.camera_index,
+            width=cfg.camera.width,
+            height=cfg.camera.height,
+            fps=cfg.camera.fps,
         )
-        return
+        if not stream.open():
+            request_live_stop(st.session_state)
+            st.session_state.status_text = "Camera Error"
+            _close_live_stream()
+            frame_placeholder.error(
+                f"Unable to open camera index {cfg.camera.camera_index}. "
+                "Verify that your webcam is connected and not in use by another application."
+            )
+            return
+        register_resource(stream)
+        st.session_state.live_stream = stream
+
+    t_start = float(st.session_state.live_start_time or time.perf_counter())
+    frame_idx = int(st.session_state.live_frame_index or 0)
+    last_metrics_update = 0.0
 
     try:
-        t_start = time.perf_counter()
-        frame_idx = 0
         while st.session_state.live_running:
             ok, frame = stream.read()
             if not ok or frame is None:
                 frame_placeholder.warning("Camera stream ended or returned an empty frame.")
+                request_live_stop(st.session_state)
+                _close_live_stream()
                 break
 
             frame_idx += 1
-            elapsed = time.perf_counter() - t_start
+            st.session_state.live_frame_index = frame_idx
+            now = time.perf_counter()
+            elapsed = now - t_start
             result = pipeline.process_frame(
                 frame=frame,
                 frame_index=frame_idx,
@@ -592,54 +680,74 @@ def page_live_detection() -> None:
             rgb = cv2.cvtColor(result.annotated_frame, cv2.COLOR_BGR2RGB)
             frame_placeholder.image(rgb, channels="RGB", use_container_width=True)
 
-            snap = result.snapshot
-            with metrics_placeholder.container():
-                st.markdown("#### Live Telemetry")
-                m1, m2 = st.columns(2)
-                m1.metric("FPS", f"{snap.fps:.1f}")
-                m2.metric("Active / Unique", f"{snap.active_objects} / {snap.unique_objects}")
-                m3, m4 = st.columns(2)
-                m3.metric("People / Vehicles", f"{snap.active_people} / {snap.active_vehicles}")
-                m4.metric("Line Crossings", pipeline.counting.total_crossings)
-                st.caption(
-                    f"L:{snap.moving_left} · R:{snap.moving_right} · "
-                    f"U:{snap.moving_up} · D:{snap.moving_down} · Static:{snap.stationary}"
-                )
-    finally:
-        stream.release()
+            if should_throttle_metrics_update(last_metrics_update, now, min_interval_sec=0.25):
+                last_metrics_update = now
+                snap = result.snapshot
+                with metrics_placeholder.container():
+                    st.markdown("#### Live Telemetry")
+                    m1, m2 = st.columns(2)
+                    m1.metric("FPS", f"{snap.fps:.1f}")
+                    m2.metric("Active / Unique", f"{snap.active_objects} / {snap.unique_objects}")
+                    m3, m4 = st.columns(2)
+                    m3.metric("People / Vehicles", f"{snap.active_people} / {snap.active_vehicles}")
+                    m4.metric("Line Crossings", pipeline.counting.total_crossings)
+                    st.caption(
+                        f"L:{snap.moving_left} · R:{snap.moving_right} · "
+                        f"U:{snap.moving_up} · D:{snap.moving_down} · Static:{snap.stationary}"
+                    )
+    except Exception as exc:
+        request_live_stop(st.session_state)
+        _close_live_stream()
+        frame_placeholder.error(f"Live detection stopped due to an error: {exc}")
 
 
 # ---------------------------------------------------------------------------
 # PAGE 3: VIDEO ANALYSIS
 # ---------------------------------------------------------------------------
-def _load_video_source(video_path: Path, source_name: str) -> None:
-    _close_video_writer()
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        st.error(f"Could not open video file: {source_name}")
-        return
-    fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
-    if fps <= 1.0 or fps > 240.0:
-        fps = 24.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    ok, first_frame = cap.read()
-    cap.release()
+def _load_video_source(
+    video_path: Path,
+    source_name: str,
+    temp_dir: Optional[str] = None,
+    upload_id: Optional[str] = None,
+    preserve_temp_dir: bool = False,
+) -> bool:
+    try:
+        reader = ManagedVideoReader(video_path, default_fps=24.0)
+    except (FileNotFoundError, RuntimeError) as exc:
+        st.error(f"Could not open video file '{source_name}': {exc}")
+        if temp_dir and temp_dir != st.session_state.get("video_temp_dir"):
+            _cleanup_video_temp_dir(temp_dir)
+        return False
 
+    ok, first_frame = reader.read_frame_at(0)
+    reader.seek(0)
+
+    old_temp_dir = st.session_state.get("video_temp_dir")
+    _close_video_resources()
+
+    st.session_state.video_reader = reader
     st.session_state.video_input_path = str(video_path)
     st.session_state.video_source_name = source_name
-    st.session_state.video_source_fps = fps
-    st.session_state.video_total_frames = total
-    st.session_state.video_width = w
-    st.session_state.video_height = h
+    st.session_state.video_source_fps = reader.source_fps
+    st.session_state.video_total_frames = reader.total_frames
+    st.session_state.video_width = reader.width
+    st.session_state.video_height = reader.height
     st.session_state.video_cursor = 0
     st.session_state.video_state = "idle"
     st.session_state.video_output_path = None
+    st.session_state.video_replay_autoplay = False
     st.session_state.video_last_frame_rgb = (
         cv2.cvtColor(first_frame, cv2.COLOR_BGR2RGB) if ok and first_frame is not None else None
     )
+    if preserve_temp_dir:
+        pass
+    else:
+        st.session_state.video_temp_dir = temp_dir
+        st.session_state.video_upload_id = upload_id
+        if old_temp_dir and old_temp_dir != temp_dir:
+            _cleanup_video_temp_dir(old_temp_dir, active_path=str(video_path))
     st.session_state.status_text = f"Loaded {source_name}"
+    return True
 
 
 def page_video_analysis() -> None:
@@ -656,19 +764,56 @@ def page_video_analysis() -> None:
             "Upload Video (MP4, AVI, MOV, MKV, WEBM)",
             type=["mp4", "avi", "mov", "mkv", "webm"],
         )
-        if uploaded is not None and uploaded.name != st.session_state.video_source_name:
-            tmp_dir = Path(tempfile.mkdtemp(prefix="visiontrack_"))
-            in_path = tmp_dir / uploaded.name
-            in_path.write_bytes(uploaded.getbuffer())
-            st.session_state.video_temp_dir = str(tmp_dir)
-            _load_video_source(in_path, uploaded.name)
+        if uploaded is not None:
+            raw_file_id = getattr(uploaded, "file_id", None)
+            if (
+                raw_file_id is not None
+                and raw_file_id == st.session_state.last_seen_upload_file_id
+                and st.session_state.last_seen_upload_id is not None
+            ):
+                # Reuse cached identity across chunk reruns without re-hashing the full video buffer
+                upload_id = st.session_state.last_seen_upload_id
+            else:
+                raw_bytes = uploaded.getvalue()
+                upload_id = compute_upload_identity(
+                    raw_bytes,
+                    file_id=raw_file_id,
+                )
+                if upload_id != st.session_state.last_seen_upload_id:
+                    display_name = sanitize_display_name(uploaded.name)
+                    try:
+                        get_safe_extension(uploaded.name, ALLOWED_VIDEO_EXTENSIONS)
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    else:
+                        tmp_dir = Path(tempfile.mkdtemp(prefix="visiontrack_"))
+                        register_temp_dir(tmp_dir)
+                        # UUID filename with validated extension: client-supplied names never become path components
+                        in_path = build_safe_upload_path(tmp_dir, uploaded.name, ALLOWED_VIDEO_EXTENSIONS)
+                        try:
+                            in_path.write_bytes(raw_bytes)
+                        except OSError as exc:
+                            _cleanup_video_temp_dir(str(tmp_dir))
+                            st.error(f"Could not save uploaded video: {exc}")
+                        else:
+                            if _load_video_source(
+                                in_path,
+                                display_name,
+                                temp_dir=str(tmp_dir),
+                                upload_id=upload_id,
+                            ):
+                                st.session_state.last_seen_upload_id = upload_id
+                                st.session_state.last_seen_upload_file_id = raw_file_id
+        else:
+            st.session_state.last_seen_upload_id = None
+            st.session_state.last_seen_upload_file_id = None
 
     with demo_col:
         st.markdown("<div style='height:26px'></div>", unsafe_allow_html=True)
         if st.button("🎬 Load Offline Demo Video", use_container_width=True):
             with st.spinner("Generating offline demo video..."):
                 demo_path = generate_demo_video(SAMPLE_VIDEOS_DIR / "demo_traffic.mp4")
-            _load_video_source(demo_path, demo_path.name)
+            _load_video_source(demo_path, demo_path.name, temp_dir=None, upload_id=None)
             st.rerun()
 
     if not st.session_state.video_input_path:
@@ -676,8 +821,9 @@ def page_video_analysis() -> None:
         return
 
     # Metadata bar
+    safe_caption_name = str(st.session_state.video_source_name or "").replace("`", "'")
     st.caption(
-        f"Source: `{st.session_state.video_source_name}` | "
+        f"Source: `{safe_caption_name}` | "
         f"Resolution: `{st.session_state.video_width}x{st.session_state.video_height}` | "
         f"Source FPS: `{st.session_state.video_source_fps:.1f}` | "
         f"Frames: `{st.session_state.video_total_frames}` | "
@@ -703,36 +849,51 @@ def page_video_analysis() -> None:
     with b3:
         resume_clicked = st.button(
             "⏯ Resume",
-            disabled=(state != "paused"),
+            disabled=(state != "paused" or st.session_state.video_writer is None),
             use_container_width=True,
         )
     with b4:
         replay_clicked = st.button(
             "🔁 Replay Video",
-            disabled=(not st.session_state.video_output_path),
+            disabled=(state != "completed" or not st.session_state.video_output_path),
             use_container_width=True,
         )
     with b5:
         reset_clicked = st.button("↺ Reset", use_container_width=True)
 
     if start_clicked:
-        _close_video_writer()
+        _close_video_resources()
         pipeline = get_pipeline()
         pipeline.apply_config(cfg)
         pipeline.reset_session()
         ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = OUTPUTS_DIR / f"processed_{ts_tag}.mp4"
-        st.session_state.video_output_path = str(out_path)
-        st.session_state.video_writer = _SafeVideoWriter(
-            out_path,
-            st.session_state.video_source_fps,
-            st.session_state.video_width,
-            st.session_state.video_height,
-        )
-        st.session_state.video_cursor = 0
-        st.session_state.video_state = "running"
-        st.session_state.status_text = "Processing Video..."
-        st.rerun()
+        try:
+            reader = ManagedVideoReader(
+                st.session_state.video_input_path,
+                default_fps=st.session_state.video_source_fps,
+            )
+            writer = _SafeVideoWriter(
+                out_path,
+                reader.source_fps,
+                reader.width,
+                reader.height,
+            )
+        except Exception as exc:
+            _close_video_resources()
+            st.session_state.video_state = "idle"
+            st.session_state.video_cursor = 0
+            st.session_state.video_output_path = None
+            st.error(f"Could not start video processing: {exc}")
+        else:
+            st.session_state.video_reader = reader
+            st.session_state.video_output_path = str(out_path)
+            st.session_state.video_writer = writer
+            st.session_state.video_cursor = 0
+            st.session_state.video_replay_autoplay = False
+            st.session_state.video_state = "running"
+            st.session_state.status_text = "Processing Video..."
+            st.rerun()
 
     if pause_clicked:
         st.session_state.video_state = "paused"
@@ -746,12 +907,16 @@ def page_video_analysis() -> None:
 
     if replay_clicked:
         st.session_state.video_replay_key += 1
+        st.session_state.video_replay_autoplay = True
 
     if reset_clicked:
-        _close_video_writer()
         if st.session_state.pipeline is not None:
             st.session_state.pipeline.reset_session()
-        _load_video_source(Path(st.session_state.video_input_path), st.session_state.video_source_name)
+        _load_video_source(
+            Path(st.session_state.video_input_path),
+            st.session_state.video_source_name,
+            preserve_temp_dir=True,
+        )
         st.rerun()
 
     # Progress & Preview layout
@@ -762,29 +927,50 @@ def page_video_analysis() -> None:
     preview_box = vis_col.empty()
     stats_box = side_col.empty()
 
-    # Incremental chunk processing so Pause button remains responsive and exact
+    # Incremental sequential chunk processing using one persistent ManagedVideoReader
+    # so Pause/Resume never introduces H.264 keyframe seek drift.
     if st.session_state.video_state == "running":
         pipeline = get_pipeline()
         pipeline.apply_config(cfg)
-        cap = cv2.VideoCapture(st.session_state.video_input_path)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, float(st.session_state.video_cursor))
+        reader: Optional[ManagedVideoReader] = st.session_state.video_reader
         writer: Optional[_SafeVideoWriter] = st.session_state.video_writer
+
+        if reader is None or not reader.is_opened:
+            if writer is None or not writer.is_opened:
+                _close_video_resources()
+                st.session_state.video_state = "idle"
+                st.session_state.video_cursor = 0
+                st.session_state.video_output_path = None
+                st.error("Video writer was closed; click **Process Video** to restart cleanly.")
+                return
+            try:
+                reader = ManagedVideoReader(
+                    st.session_state.video_input_path,
+                    default_fps=st.session_state.video_source_fps,
+                )
+                reader.seek(st.session_state.video_cursor)
+                st.session_state.video_reader = reader
+            except Exception as exc:
+                _close_video_resources()
+                st.session_state.video_state = "idle"
+                st.session_state.video_cursor = 0
+                st.session_state.video_output_path = None
+                st.error(f"Could not resume video reader: {exc}")
+                return
 
         chunk_size = 15  # Process 15 frames per UI cycle for snappy pause/resume responsiveness
         finished = False
         frames_done_in_chunk = 0
+        had_error = False
 
         try:
             while frames_done_in_chunk < chunk_size:
-                ok, frame = cap.read()
+                ok, frame, idx, ts = reader.read_next()
                 if not ok or frame is None:
                     finished = True
                     break
 
-                st.session_state.video_cursor += 1
-                idx = st.session_state.video_cursor
-                ts = idx / max(1.0, float(st.session_state.video_source_fps))
-
+                st.session_state.video_cursor = idx
                 result = pipeline.process_frame(
                     frame=frame,
                     frame_index=idx,
@@ -815,14 +1001,24 @@ def page_video_analysis() -> None:
                     )
 
                 frames_done_in_chunk += 1
-        finally:
-            cap.release()
+        except Exception as exc:
+            had_error = True
+            _close_video_resources()
+            st.session_state.video_state = "idle"
+            st.session_state.video_cursor = 0
+            st.session_state.video_output_path = None
+            st.session_state.status_text = "Video Processing Error"
+            st.error(f"Video processing interrupted (click Process Video to restart): {exc}")
 
-        if finished or st.session_state.video_cursor >= total_frames:
-            _close_video_writer()
-            st.session_state.video_state = "completed"
-            st.session_state.status_text = "Video Analysis Completed"
-        st.rerun()
+        if not had_error:
+            if finished or (
+                st.session_state.video_total_frames > 0
+                and st.session_state.video_cursor >= st.session_state.video_total_frames
+            ):
+                _close_video_resources()
+                st.session_state.video_state = "completed"
+                st.session_state.status_text = "Video Analysis Completed"
+            st.rerun()
 
     else:
         # Display paused frame or completed replayable MP4
@@ -831,7 +1027,13 @@ def page_video_analysis() -> None:
             if out_file.exists():
                 with vis_col:
                     st.markdown("#### Processed Video Player (Replay Enabled)")
-                    st.video(str(out_file), start_time=0)
+                    with st.container(key=f"video_player_{st.session_state.video_replay_key}"):
+                        st.video(
+                            str(out_file),
+                            start_time=0,
+                            autoplay=bool(st.session_state.video_replay_autoplay),
+                        )
+                    st.session_state.video_replay_autoplay = False
             elif st.session_state.video_last_frame_rgb is not None:
                 preview_box.image(st.session_state.video_last_frame_rgb, use_container_width=True)
         elif st.session_state.video_last_frame_rgb is not None:
@@ -862,13 +1064,15 @@ def page_video_analysis() -> None:
                     and out_path_str
                     and Path(out_path_str).exists()
                 ):
-                    st.download_button(
-                        label="⬇ Processed Video (.mp4)",
-                        data=Path(out_path_str).read_bytes(),
-                        file_name=Path(out_path_str).name,
-                        mime="video/mp4",
-                        use_container_width=True,
-                    )
+                    out_file = Path(out_path_str)
+                    with open(out_file, "rb") as video_fh:
+                        st.download_button(
+                            label="⬇ Processed Video (.mp4)",
+                            data=video_fh,
+                            file_name=out_file.name,
+                            mime="video/mp4",
+                            use_container_width=True,
+                        )
                 else:
                     st.button(
                         "Finish to Download Video",
@@ -928,7 +1132,7 @@ def page_analytics() -> None:
     with k3:
         st.markdown(_kpi_html("People / Vehicles", f"{snap.unique_people} / {snap.unique_vehicles}", "Unique classified IDs"), unsafe_allow_html=True)
     with k4:
-        st.markdown(_kpi_html("Line Crossings", str(len(crossings_df)), "Deduplicated events"), unsafe_allow_html=True)
+        st.markdown(_kpi_html("Line Crossings", str(pipeline.counting.total_crossings), "Deduplicated events"), unsafe_allow_html=True)
 
     # Row 1: Class distribution & 8-way Direction distribution
     r1_left, r1_right = st.columns(2)
@@ -1189,14 +1393,34 @@ def page_settings() -> None:
                 "Inference Resolution (px)", options=list(SUPPORTED_IMAGE_SIZES), value=SUPPORTED_IMAGE_SIZES[size_idx]
             )
 
-        preset = st.selectbox("Quick Category Preset", ["Custom"] + list(CATEGORY_PRESETS.keys()))
-        if preset != "Custom":
-            cfg.detection.selected_classes = list(CATEGORY_PRESETS[preset])
+        if st.session_state._pending_preset is not None:
+            st.session_state.settings_preset = st.session_state._pending_preset
+            st.session_state.settings_last_preset = st.session_state._pending_preset
+            st.session_state._pending_preset = None
+
+        if st.session_state._pending_selected_classes is not None:
+            st.session_state.settings_selected_classes = list(
+                st.session_state._pending_selected_classes
+            )
+            st.session_state._pending_selected_classes = None
+
+        preset = st.selectbox(
+            "Quick Category Preset",
+            ["Custom"] + list(CATEGORY_PRESETS.keys()),
+            key="settings_preset",
+        )
+        if preset != st.session_state.settings_last_preset:
+            st.session_state.settings_last_preset = preset
+            if preset != "Custom":
+                st.session_state.settings_selected_classes = list(CATEGORY_PRESETS[preset])
+
+        if "settings_selected_classes" not in st.session_state:
+            st.session_state.settings_selected_classes = list(cfg.detection.selected_classes)
 
         cfg.detection.selected_classes = st.multiselect(
             "Active Object Categories (COCO)",
             options=list(COCO_CLASSES.values()),
-            default=cfg.detection.selected_classes,
+            key="settings_selected_classes",
         )
 
     with tab_dir:
@@ -1229,7 +1453,8 @@ def page_settings() -> None:
         t1, t2 = st.columns(2)
         with t1:
             cfg.tracking.track_high_thresh = st.slider(
-                "High-Confidence Threshold", 0.15, 0.85, float(cfg.tracking.track_high_thresh), 0.05
+                "High-Confidence Threshold", 0.15, 0.85, float(cfg.tracking.track_high_thresh), 0.05,
+                help="Applied directly to ByteTrack Stage-1 matching (must be greater than Low-Confidence threshold).",
             )
             cfg.tracking.track_low_thresh = st.slider(
                 "Low-Confidence Recovery Threshold", 0.05, 0.40, float(cfg.tracking.track_low_thresh), 0.02
@@ -1332,18 +1557,26 @@ def page_settings() -> None:
     a1, a2 = st.columns([1, 1])
     with a1:
         if st.button("💾 Apply & Save Settings", type="primary", use_container_width=True):
-            st.session_state.config = cfg
-            if st.session_state.pipeline is not None:
-                with st.spinner("Applying updated AI configuration..."):
-                    st.session_state.pipeline.apply_config(cfg)
-            st.session_state.status_text = "Settings Applied"
-            st.success("Configuration applied to all active engines.")
-            st.rerun()
+            try:
+                cfg.tracking.validate()
+            except ValueError as exc:
+                st.error(f"Invalid tracking configuration: {exc}")
+            else:
+                st.session_state.config = cfg
+                if st.session_state.pipeline is not None:
+                    with st.spinner("Applying updated AI configuration..."):
+                        st.session_state.pipeline.apply_config(cfg)
+                st.session_state.status_text = "Settings Applied"
+                st.success("Configuration applied to all active engines.")
+                st.rerun()
     with a2:
         if st.button("↺ Restore Default Settings", use_container_width=True):
-            st.session_state.config = AppConfig()
+            defaults = AppConfig()
+            st.session_state.config = defaults
+            st.session_state._pending_preset = "Custom"
+            st.session_state._pending_selected_classes = list(defaults.detection.selected_classes)
             if st.session_state.pipeline is not None:
-                st.session_state.pipeline.apply_config(st.session_state.config)
+                st.session_state.pipeline.apply_config(defaults)
             st.success("Default settings restored.")
             st.rerun()
 
@@ -1354,6 +1587,16 @@ def page_settings() -> None:
 def main() -> None:
     _init_session_state()
     selected_page = render_sidebar()
+
+    prev_page = st.session_state.get("last_page")
+    if prev_page != selected_page:
+        if prev_page == "Live Detection":
+            request_live_stop(st.session_state)
+            _close_live_stream()
+        if prev_page == "Video Analysis" and st.session_state.video_state == "running":
+            st.session_state.video_state = "paused"
+            st.session_state.status_text = f"Paused at frame {st.session_state.video_cursor}"
+        st.session_state.last_page = selected_page
 
     if selected_page == "Overview":
         page_overview()

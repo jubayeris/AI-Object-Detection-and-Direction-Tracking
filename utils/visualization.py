@@ -62,6 +62,8 @@ class FrameVisualizer:
         in_place: bool = True,
     ) -> np.ndarray:
         """Render all enabled overlays onto the BGR frame."""
+        if frame is None or frame.size == 0:
+            return frame
         canvas = frame if in_place else frame.copy()
         h, w = canvas.shape[:2]
 
@@ -183,13 +185,16 @@ class FrameVisualizer:
 
         mag = math.hypot(d_state.dx, d_state.dy)
         if mag < 1e-3:
-            return
+            rad = math.radians(d_state.angle_deg)
+            ux, uy = math.cos(rad), math.sin(rad)
+            mag = float(self.config.min_arrow_length)
+        else:
+            ux, uy = d_state.dx / mag, d_state.dy / mag
 
         length = max(
             self.config.min_arrow_length,
             min(self.config.max_arrow_length, int(round(mag * self.config.arrow_scale))),
         )
-        ux, uy = d_state.dx / mag, d_state.dy / mag
         tip = (int(round(cx + ux * length)), int(round(cy + uy * length)))
 
         # Subtle dark outline behind arrow for readability on bright video backgrounds
@@ -260,10 +265,12 @@ class FrameVisualizer:
             else:
                 anchor_x = p1[0] + 10
                 anchor_y = min(p1[1], p2[1]) + 4
-            bx1 = max(6, min(frame_w - tw - 16, anchor_x))
-            by1 = max(48, min(frame_h - th - 14, anchor_y))
-            cv2.rectangle(canvas, (bx1, by1), (bx1 + tw + 12, by1 + th + 10), (15, 23, 42), -1)
-            cv2.rectangle(canvas, (bx1, by1), (bx1 + tw + 12, by1 + th + 10), color, 1, cv2.LINE_AA)
+            bx1 = max(2, min(max(2, frame_w - tw - 16), anchor_x))
+            by1 = max(48 if frame_h >= 120 else 2, min(max(2, frame_h - th - 14), anchor_y))
+            bx2 = min(frame_w - 1, bx1 + tw + 12)
+            by2 = min(frame_h - 1, by1 + th + 10)
+            cv2.rectangle(canvas, (bx1, by1), (bx2, by2), (15, 23, 42), -1)
+            cv2.rectangle(canvas, (bx1, by1), (bx2, by2), color, 1, cv2.LINE_AA)
             cv2.putText(
                 canvas,
                 tag,
@@ -285,19 +292,22 @@ class FrameVisualizer:
         hud_text = f"FPS: {fps:5.1f}  |  Active Tracks: {active_count}  |  {device_label}"
         font = cv2.FONT_HERSHEY_SIMPLEX
         (tw, th), _ = cv2.getTextSize(hud_text, font, 0.50, 1)
-        x1, y1 = 12, 12
-        x2, y2 = x1 + tw + 20, y1 + th + 16
-        overlay = canvas.copy()
-        cv2.rectangle(overlay, (x1, y1), (x2, y2), (15, 23, 42), -1)
-        cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0.0, canvas)
-        cv2.rectangle(canvas, (x1, y1), (x2, y2), (60, 180, 220), 1, cv2.LINE_AA)
-        cv2.putText(
-            canvas,
-            hud_text,
-            (x1 + 10, y2 - 8),
-            font,
-            0.50,
-            (241, 245, 249),
-            1,
-            cv2.LINE_AA,
-        )
+        h, w = canvas.shape[:2]
+        x1, y1 = min(12, max(0, w - 1)), min(12, max(0, h - 1))
+        x2, y2 = min(w, x1 + tw + 20), min(h, y1 + th + 16)
+        if x2 > x1 and y2 > y1:
+            # Blend only the HUD ROI instead of copying the entire video frame every tick
+            roi = canvas[y1:y2, x1:x2]
+            hud_bg = np.full_like(roi, (15, 23, 42))
+            cv2.addWeighted(hud_bg, 0.78, roi, 0.22, 0.0, dst=roi)
+            cv2.rectangle(canvas, (x1, y1), (x2 - 1, y2 - 1), (60, 180, 220), 1, cv2.LINE_AA)
+            cv2.putText(
+                canvas,
+                hud_text,
+                (x1 + 10, max(y1 + th, y2 - 8)),
+                font,
+                0.50,
+                (241, 245, 249),
+                1,
+                cv2.LINE_AA,
+            )

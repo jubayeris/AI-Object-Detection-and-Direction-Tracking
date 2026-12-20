@@ -65,7 +65,7 @@ def get_system_capabilities() -> SystemCapabilities:
         cuda_vram_total_mb=vram_total_mb,
         cuda_version=cuda_version,
         fp16_supported=fp16_supported,
-        recommended_device="cuda" if cuda_available else "cpu",
+        recommended_device="cuda:0" if cuda_available else "cpu",
     )
 
 

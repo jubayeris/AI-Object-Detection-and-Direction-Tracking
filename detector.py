@@ -48,16 +48,25 @@ class Detection:
         return self.width * self.height
 
 
-def ensure_model_downloaded(model_name: str = "yolo11n.pt") -> Path:
-    """Ensure the requested YOLO weights file exists locally under models/ for offline use."""
+def _validate_model_name(model_name: str) -> str:
+    """Reject path traversal or non-weights model filenames."""
+    name = (model_name or "").strip()
+    if not name or Path(name).name != name or "/" in name or "\\" in name or not name.endswith(".pt"):
+        raise ValueError(f"Invalid YOLO model filename: {model_name!r}")
+    return name
+
+
+def _download_or_locate_model(model_name: str = "yolo11n.pt") -> Tuple[Path, Optional[YOLO]]:
+    """Locate weights under models/ or download once and return ``(path, loaded_model)``."""
+    safe_name = _validate_model_name(model_name)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = MODELS_DIR / model_name
+    target_path = MODELS_DIR / safe_name
     if target_path.exists() and target_path.stat().st_size > 0:
-        return target_path
+        return target_path, None
 
     # Ultralytics downloads into cwd when given a bare filename; move cleanly into models/
-    cwd_candidate = Path.cwd() / model_name
-    model = YOLO(model_name)
+    cwd_candidate = Path.cwd() / safe_name
+    model = YOLO(safe_name)
     ckpt_path = getattr(model, "ckpt_path", None)
     if ckpt_path and Path(ckpt_path).exists():
         src = Path(ckpt_path)
@@ -71,7 +80,13 @@ def ensure_model_downloaded(model_name: str = "yolo11n.pt") -> Path:
     elif cwd_candidate.exists() and cwd_candidate.resolve() != target_path.resolve():
         shutil.move(str(cwd_candidate), str(target_path))
 
-    return target_path if target_path.exists() else Path(model_name)
+    return (target_path if target_path.exists() else Path(safe_name)), model
+
+
+def ensure_model_downloaded(model_name: str = "yolo11n.pt") -> Path:
+    """Ensure the requested YOLO weights file exists locally under models/ for offline use."""
+    path, _ = _download_or_locate_model(model_name)
+    return path
 
 
 class ObjectDetector:
@@ -94,11 +109,11 @@ class ObjectDetector:
 
     def _load_model(self) -> None:
         """Load YOLO weights from models/ (downloading once if absent) and warm up the runtime."""
-        resolved_path = ensure_model_downloaded(self.config.model_name)
+        resolved_path, preloaded = _download_or_locate_model(self.config.model_name)
         self.model_path = resolved_path
 
         try:
-            self.model = YOLO(str(resolved_path))
+            self.model = preloaded if preloaded is not None else YOLO(str(resolved_path))
             self.model.to(self.device)
         except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
             logger.warning("Failed to initialize YOLO on %s (%s). Falling back to CPU.", self.device, exc)
@@ -164,7 +179,10 @@ class ObjectDetector:
             self._fallback_triggered = False
             self._load_model()
         else:
-            self.use_fp16 = self._can_use_fp16(self.device, config.use_fp16)
+            new_fp16 = self._can_use_fp16(self.device, config.use_fp16)
+            if new_fp16 != self.use_fp16:
+                self.use_fp16 = new_fp16
+                self._warmup()
 
     @property
     def device_label(self) -> str:
