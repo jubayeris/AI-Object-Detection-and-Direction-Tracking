@@ -10,9 +10,9 @@ Implements two-stage IoU + linear-assignment association (Zhang et al., ECCV 202
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
-from typing import Deque, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -100,11 +100,14 @@ class BoxKalmanFilter:
         z = _bbox_to_cxcywh(bbox)
         y = z - (self.H @ self.x)
         S = self.H @ self.P @ self.H.T + self.R
-        K = self.P @ self.H.T @ np.linalg.inv(S)
+        # Solve S @ K.T = H @ P.T instead of explicit matrix inversion for numerical stability
+        K = np.linalg.solve(S, self.H @ self.P.T).T
         self.x = self.x + K @ y
         self.x[2] = max(2.0, self.x[2])
         self.x[3] = max(2.0, self.x[3])
-        self.P = (self._I - K @ self.H) @ self.P
+        # Joseph form preserves symmetry and positive semi-definiteness across long streams
+        i_kh = self._I - K @ self.H
+        self.P = i_kh @ self.P @ i_kh.T + K @ self.R @ K.T
         return _cxcywh_to_bbox(self.x)
 
     @property
@@ -144,10 +147,14 @@ class _InternalTrack:
     is_confirmed: bool = False
     state: str = "active"  # "active" | "lost" | "removed"
     history: Deque[Tuple[float, float]] = field(default_factory=deque)
+    class_votes: Counter = field(default_factory=Counter)
+    class_names: Dict[int, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.history = deque(maxlen=self.max_history)
         self.history.append(self.center)
+        self.class_votes[self.class_id] += max(0.1, float(self.confidence))
+        self.class_names[self.class_id] = self.class_name
 
     @property
     def center(self) -> Tuple[float, float]:
@@ -164,10 +171,12 @@ class _InternalTrack:
         # Keep raw detection bbox for crisp visual alignment while Kalman tracks smooth motion
         self.bbox = det.bbox
         self.confidence = det.confidence
-        # Keep dominant class when confident
-        if det.confidence >= 0.35 or det.class_id == self.class_id:
-            self.class_id = det.class_id
-            self.class_name = det.class_name
+        # Confidence-weighted majority voting prevents single noisy frames from mutating track class
+        self.class_votes[det.class_id] += max(0.1, float(det.confidence))
+        self.class_names[det.class_id] = det.class_name
+        dominant_cls = max(self.class_votes.items(), key=lambda kv: kv[1])[0]
+        self.class_id = dominant_cls
+        self.class_name = self.class_names.get(dominant_cls, det.class_name)
         self.hits += 1
         self.time_since_update = 0
         self.state = "active"
@@ -201,13 +210,16 @@ def _linear_assignment(
         return [], list(range(len(tracks))), list(range(len(detections)))
 
     iou_mat = compute_iou_matrix([t.bbox for t in tracks], [d.bbox for d in detections])
-    cost_mat = 1.0 - iou_mat
+    # Assign a huge sentinel cost to below-threshold pairs so an ineligible zero-overlap
+    # same-class detection can never displace an eligible overlapping detection.
+    ineligible_cost = 1e6
+    cost_mat = np.full(iou_mat.shape, ineligible_cost, dtype=np.float64)
 
-    # Small penalty for mismatched class IDs to prevent ID swaps between overlapping classes
     for t_idx, trk in enumerate(tracks):
         for d_idx, det in enumerate(detections):
-            if trk.class_id != det.class_id:
-                cost_mat[t_idx, d_idx] = min(1.0, cost_mat[t_idx, d_idx] + 0.15)
+            if iou_mat[t_idx, d_idx] >= min_iou:
+                penalty = 0.15 if trk.class_id != det.class_id else 0.0
+                cost_mat[t_idx, d_idx] = (1.0 - iou_mat[t_idx, d_idx]) + penalty
 
     row_ind, col_ind = linear_sum_assignment(cost_mat)
 
@@ -230,7 +242,9 @@ class ByteTracker:
     """ByteTrack multi-object tracker maintaining stable IDs and movement trajectories."""
 
     def __init__(self, config: Optional[TrackingConfig] = None) -> None:
-        self.config = config or TrackingConfig()
+        cfg = config or TrackingConfig()
+        cfg.validate()
+        self.config = cfg
         self._next_id: int = 1
         self._tracks: List[_InternalTrack] = []
         self._frame_count: int = 0
@@ -242,7 +256,13 @@ class ByteTracker:
         self._frame_count = 0
 
     def update_config(self, config: TrackingConfig) -> None:
+        """Validate and apply updated tracking settings, resizing existing trail buffers."""
+        config.validate()
         self.config = config
+        for trk in self._tracks:
+            if trk.history.maxlen != config.max_history:
+                trk.history = deque(trk.history, maxlen=config.max_history)
+            trk.max_history = config.max_history
 
     def update(self, detections: List[Detection]) -> List[TrackedObject]:
         """Update tracker state with current frame detections and return confirmed active tracks."""
@@ -293,7 +313,8 @@ class ByteTracker:
             unconfirmed_pool[t_idx].update(rem_high_dets[d_idx], self.config.min_hits)
 
         for idx in unmatched_unconf_idx:
-            unconfirmed_pool[idx].state = "removed"
+            if unconfirmed_pool[idx].time_since_update > self.config.tentative_buffer:
+                unconfirmed_pool[idx].state = "removed"
 
         # Spawn new tracks for remaining high-confidence detections exceeding new_track_thresh
         for d_idx in final_unmatched_high_idx:
@@ -338,3 +359,8 @@ class ByteTracker:
     @property
     def lost_track_count(self) -> int:
         return sum(1 for t in self._tracks if t.is_confirmed and t.state == "lost")
+
+    @property
+    def retained_track_ids(self) -> Set[int]:
+        """IDs of all tracks currently retained (active, lost, and tentative within buffer)."""
+        return {t.track_id for t in self._tracks}

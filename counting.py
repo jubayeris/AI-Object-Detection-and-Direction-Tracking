@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 from config import CountingLineConfig
 
@@ -35,8 +36,26 @@ class LineCounterStats:
     by_class: Dict[str, int] = field(default_factory=dict)
 
 
+_SIDE_EPS = 1e-6
+
+
 def _cross_2d(o: Tuple[float, float], a: Tuple[float, float], b: Tuple[float, float]) -> float:
     return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+
+def _side_of_line(
+    l1: Tuple[float, float],
+    l2: Tuple[float, float],
+    p: Tuple[float, float],
+    eps: float = _SIDE_EPS,
+) -> int:
+    """Return +1 (side A), -1 (side B), or 0 (on the infinite line) for point p relative to l1->l2."""
+    value = _cross_2d(l1, l2, p)
+    if value > eps:
+        return 1
+    if value < -eps:
+        return -1
+    return 0
 
 
 def _on_segment(p: Tuple[float, float], q: Tuple[float, float], r: Tuple[float, float], eps: float = 1e-6) -> bool:
@@ -78,13 +97,24 @@ def segments_intersect(
 class CountingEngine:
     """Monitors tracked object trajectories against configurable virtual counting lines."""
 
-    def __init__(self, lines: Optional[List[CountingLineConfig]] = None) -> None:
+    def __init__(
+        self,
+        lines: Optional[List[CountingLineConfig]] = None,
+        max_events: int = 5000,
+    ) -> None:
         self._lines: List[CountingLineConfig] = list(lines) if lines is not None else []
+        self._max_events: int = max(1, int(max_events))
         self._prev_positions: Dict[int, Tuple[float, float]] = {}
         # Strict deduplication key: (line_id, track_id, crossing_direction)
         self._counted_keys: Set[Tuple[str, int, str]] = set()
+        # Last strictly non-zero side per (line_id, track_id); touching the line keeps the previous side
+        self._last_sides: Dict[Tuple[str, int], int] = {}
+        # Tracks whose prior position must be re-evaluated after an enabled line's geometry moved
+        self._recompute_from_prev: Set[Tuple[str, int]] = set()
+        self._last_frame_dims: Optional[Tuple[int, int]] = None
         self._stats: Dict[str, LineCounterStats] = {}
-        self._events: List[CrossingEvent] = []
+        self._events: Deque[CrossingEvent] = deque(maxlen=self._max_events)
+        self._total_crossings: int = 0
         self._sync_stats()
 
     def _sync_stats(self) -> None:
@@ -94,14 +124,70 @@ class CountingEngine:
             else:
                 self._stats[line.line_id].name = line.name
 
+    def _drop_line_side_state(self, line_id: str) -> None:
+        self._last_sides = {k: v for k, v in self._last_sides.items() if k[0] != line_id}
+        self._recompute_from_prev = {k for k in self._recompute_from_prev if k[0] != line_id}
+
     def update_lines(self, lines: List[CountingLineConfig]) -> None:
-        self._lines = list(lines)
+        """Update counting lines while invalidating stale per-track side state.
+
+        - Removed lines drop cached side state (historical stats remain for reporting).
+        - Newly added, disabled, or re-enabled lines clear side state without retroactive counts.
+        - Enabled lines whose endpoints moved clear cached sides and schedule recomputation
+          against each track's previous position on the next update.
+        """
+        old_by_id = {ln.line_id: ln for ln in self._lines}
+        new_lines = list(lines)
+        new_ids = {ln.line_id for ln in new_lines}
+
+        # Remove side state for deleted lines
+        self._last_sides = {k: v for k, v in self._last_sides.items() if k[0] in new_ids}
+        self._recompute_from_prev = {k for k in self._recompute_from_prev if k[0] in new_ids}
+
+        for new_line in new_lines:
+            old_line = old_by_id.get(new_line.line_id)
+            if old_line is None:
+                # Newly added line: clear any stale state and start fresh on next observation
+                self._drop_line_side_state(new_line.line_id)
+            elif not new_line.enabled or not old_line.enabled:
+                # Line was disabled or re-enabled: do not fire retroactive crossings across gap
+                self._drop_line_side_state(new_line.line_id)
+            elif (
+                old_line.start_norm != new_line.start_norm
+                or old_line.end_norm != new_line.end_norm
+            ):
+                # Enabled line moved: recompute prior position against the new geometry
+                self._drop_line_side_state(new_line.line_id)
+                for tid in self._prev_positions:
+                    self._recompute_from_prev.add((new_line.line_id, tid))
+
+        self._lines = new_lines
         self._sync_stats()
+
+    def prune_tracks(self, active_track_ids: Iterable[int]) -> int:
+        """Drop per-track position, side, and dedup state for retired track IDs.
+
+        Safe because ByteTrack assigns monotonically increasing IDs that are never reused.
+        Historical stats and crossing events (capped by ``max_events``) are preserved.
+        """
+        active_set = set(active_track_ids)
+        stale_tids = [tid for tid in self._prev_positions if tid not in active_set]
+        if stale_tids:
+            for tid in stale_tids:
+                del self._prev_positions[tid]
+        self._last_sides = {k: v for k, v in self._last_sides.items() if k[1] in active_set}
+        self._recompute_from_prev = {k for k in self._recompute_from_prev if k[1] in active_set}
+        self._counted_keys = {k for k in self._counted_keys if k[1] in active_set}
+        return len(stale_tids)
 
     def reset(self) -> None:
         self._prev_positions.clear()
         self._counted_keys.clear()
+        self._last_sides.clear()
+        self._recompute_from_prev.clear()
+        self._last_frame_dims = None
         self._events.clear()
+        self._total_crossings = 0
         self._stats = {
             line.line_id: LineCounterStats(line_id=line.line_id, name=line.name)
             for line in self._lines
@@ -126,13 +212,23 @@ class CountingEngine:
         frame_index: int,
         timestamp_sec: float,
     ) -> List[CrossingEvent]:
-        """Check whether `track_id` crossed any enabled counting line on this step."""
+        """Check whether `track_id` crossed any enabled counting line on this step.
+
+        A crossing is recorded only when a track moves from a known non-zero origin side
+        to strictly the opposite side across the finite line segment. Exact line touches
+        (side 0) preserve the previous non-zero side and never trigger a crossing event.
+        """
+        frame_dims = (int(frame_width), int(frame_height))
+        if self._last_frame_dims is not None and frame_dims != self._last_frame_dims:
+            # Resolution changed: old pixel positions are incomparable to new line pixel endpoints
+            self._prev_positions.clear()
+            self._last_sides.clear()
+            self._recompute_from_prev.clear()
+        self._last_frame_dims = frame_dims
+
         curr = (float(center[0]), float(center[1]))
         prev = self._prev_positions.get(track_id)
         self._prev_positions[track_id] = curr
-
-        if prev is None or (abs(curr[0] - prev[0]) < 1e-6 and abs(curr[1] - prev[1]) < 1e-6):
-            return []
 
         new_events: List[CrossingEvent] = []
 
@@ -141,24 +237,33 @@ class CountingEngine:
                 continue
 
             l1, l2 = self.get_pixel_endpoints(line, frame_width, frame_height)
+            side_key = (line.line_id, track_id)
+            if side_key in self._recompute_from_prev:
+                self._recompute_from_prev.discard(side_key)
+                if prev is not None:
+                    recomputed = _side_of_line(l1, l2, prev)
+                    last_side: Optional[int] = recomputed if recomputed != 0 else None
+                    # Persist non-zero recomputed origin even if curr_side == 0 (line touch)
+                    if last_side is not None:
+                        self._last_sides[side_key] = last_side
+                else:
+                    last_side = None
+            else:
+                last_side = self._last_sides.get(side_key)
+
+            curr_side = _side_of_line(l1, l2, curr)
+            if curr_side != 0:
+                self._last_sides[side_key] = curr_side
+
+            # Genuine crossing: known origin side, arrival strictly on the opposite side (touching = side 0 never counts)
+            if prev is None or last_side is None or curr_side == 0 or curr_side == last_side:
+                continue
+
+            # The movement step must intersect the finite counting segment, not just the infinite line
             if not segments_intersect(prev, curr, l1, l2):
                 continue
 
-            # Determine which side of directed line l1->l2 the object moved from and to
-            prev_side = _cross_2d(l1, l2, prev)
-            curr_side = _cross_2d(l1, l2, curr)
-
-            # Ignore grazing touches that stay on the same side without crossing
-            if prev_side == 0.0 and curr_side == 0.0:
-                continue
-            if (prev_side > 0 and curr_side > 0) or (prev_side < 0 and curr_side < 0):
-                continue
-
-            # Convention: positive -> negative is "A->B", negative -> positive is "B->A"
-            if prev_side > 0 or curr_side < 0:
-                crossing_dir = "A->B"
-            else:
-                crossing_dir = "B->A"
+            crossing_dir = "A->B" if last_side > 0 else "B->A"
 
             if line.direction_filter in ("A->B", "B->A") and crossing_dir != line.direction_filter:
                 continue
@@ -182,6 +287,7 @@ class CountingEngine:
                 crossing_point=midpoint,
             )
             self._events.append(event)
+            self._total_crossings += 1
             new_events.append(event)
 
             stat = self._stats.setdefault(
@@ -210,4 +316,4 @@ class CountingEngine:
 
     @property
     def total_crossings(self) -> int:
-        return len(self._events)
+        return self._total_crossings

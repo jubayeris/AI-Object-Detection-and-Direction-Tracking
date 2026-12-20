@@ -29,6 +29,9 @@ env/
 # Environment variables & secrets
 .env
 .env.local
+.env.*
+!.env.example
+.streamlit/secrets.toml
 
 # Model weights (downloaded locally; do not commit large binaries)
 models/*.pt
@@ -44,8 +47,15 @@ sample_videos/*.mp4
 sample_videos/*.avi
 sample_videos/*.mov
 sample_videos/*.mkv
+sample_videos/*.webm
 temp/
 tmp/
+visiontrack_*/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
 
 # IDE & OS
 .vscode/
@@ -57,8 +67,13 @@ desktop.ini
 # Testing & caches
 .pytest_cache/
 .coverage
+.coverage.*
 htmlcov/
 .mypy_cache/
 .ruff_cache/
+.cache/
 logs/
 *.log
+
+# Local agent runtime & machine-specific tooling (installed per developer)
+.agent/

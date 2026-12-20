@@ -4,7 +4,7 @@
 ![PyTorch](https://img.shields.io/badge/PyTorch-CUDA%2012.1%20%7C%20FP16-EE4C2C?logo=pytorch&logoColor=white)
 ![Ultralytics YOLO](https://img.shields.io/badge/YOLO-YOLO11n%20%2F%20YOLOv8n-06B6D4)
 ![Streamlit](https://img.shields.io/badge/Dashboard-Streamlit%20%2B%20Plotly-FF4B4B?logo=streamlit&logoColor=white)
-![Tests](https://img.shields.io/badge/Pytest-21%20Passed-10B981)
+![Tests](https://img.shields.io/badge/Pytest-118%20Passed-10B981)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
 An offline-ready, GPU-accelerated computer vision system that detects multiple objects from live webcams or uploaded videos, maintains persistent identities with **ByteTrack**, classifies **8-way movement direction + stationary state**, counts **virtual line crossings** with duplicate prevention, and delivers real-time analytics in a dark **Streamlit + Plotly** dashboard.
@@ -103,7 +103,7 @@ Once dependencies and pretrained YOLO weights (`models/yolo11n.pt`) are download
 | Multi-Object Tracking | **Custom ByteTrack (`tracker.py`)**, **NumPy**, **SciPy** | 8-state Kalman filter + 2-stage Hungarian IoU association |
 | Computer Vision & Video | **OpenCV (`cv2`)**, **imageio-ffmpeg**, **Pillow** | Webcam DirectShow capture, HUD overlays, H.264 MP4 encoding |
 | Dashboard & Charts | **Streamlit**, **Plotly**, **Pandas** | Multi-page dark dashboard, interactive charts, CSV exports |
-| Diagnostics & Testing | **psutil**, **python-dotenv**, **pytest** | VRAM/RAM/FPS telemetry, `.env` config, 21 automated tests |
+| Diagnostics & Testing | **psutil**, **python-dotenv**, **pytest** | VRAM/RAM/FPS telemetry, `.env` config, 118 automated tests |
 
 ---
 
@@ -127,6 +127,9 @@ AI-Object-Detection-and-Direction-Tracking/
 │   ├── camera.py              # Windows DirectShow webcam discovery & stream wrapper
 │   ├── performance.py         # CUDA diagnostics, VRAM/RAM monitor, rolling FPS meter
 │   ├── sample_generator.py    # Offline demo video generator for verification
+│   ├── security.py            # Upload filename sanitization, safe cleanup & HTML escaping
+│   ├── session.py             # Live session state & shutdown resource cleanup registry
+│   ├── ui_html.py             # Escaped HTML card/header/activity builders
 │   └── visualization.py       # OpenCV HUD boxes, trails, arrows & line badges
 ├── models/                    # Local offline YOLO weights (*.pt gitignored)
 ├── sample_videos/             # Optional user test videos (gitignored)
@@ -135,10 +138,15 @@ AI-Object-Detection-and-Direction-Tracking/
 │   ├── diagrams/              # Architecture & workflow PNG diagrams
 │   ├── screenshots/           # Real application screenshots
 │   └── demo.gif               # Real animated demonstration from pipeline
-├── tests/                     # Automated pytest suite (21 tests)
+├── tests/                     # Automated pytest suite (118 tests)
+│   ├── test_config_and_analytics.py
 │   ├── test_counting.py
+│   ├── test_counting_regression.py
 │   ├── test_detection.py
 │   ├── test_direction.py
+│   ├── test_performance.py
+│   ├── test_phase1b_regressions.py
+│   ├── test_security.py
 │   └── test_tracker.py
 ├── .streamlit/config.toml     # Dark theme & server settings
 ├── requirements.txt
@@ -164,7 +172,7 @@ The system defaults to **YOLO11 Nano (`yolo11n.pt`)**, pretrained on the 80-clas
 
 1. Each BGR frame is passed directly to `ObjectDetector.detect()` without redundant memory copies.
 2. Inference runs inside `torch.inference_mode()` on CUDA with FP16 quantization (`quantize="fp16"` on Ultralytics 8.4+, `half=True` on older 8.3 releases) when supported by the GPU's compute capability (`>= 7.0`, including Ada Lovelace SM 8.9 on RTX 4050).
-3. To support ByteTrack's low-confidence occlusion recovery, YOLO runs with a confidence floor equal to `min(detection.confidence, tracking.track_low_thresh)`, while user-selected COCO class IDs are filtered natively inside YOLO.
+3. To support ByteTrack's low-confidence occlusion recovery, YOLO runs with a confidence floor equal to `min(detection.confidence, tracking.track_low_thresh, tracking.track_high_thresh)`, while user-selected COCO class IDs are filtered natively inside YOLO.
 4. If a `torch.cuda.OutOfMemoryError` ever occurs, the detector automatically clears CUDA cache and migrates cleanly to CPU fallback without crashing.
 
 ---
@@ -174,7 +182,7 @@ The system defaults to **YOLO11 Nano (`yolo11n.pt`)**, pretrained on the 80-clas
 `tracker.py` implements **ByteTrack** (Zhang et al., ECCV 2022) decoupled from the detector so it can be unit-tested deterministically and tuned independently:
 
 1. **Kalman Prediction**: Every active and temporarily lost track maintains an 8-state linear constant-velocity Kalman filter `[cx, cy, w, h, vx, vy, vw, vh]` that predicts the object's expected location on the next frame.
-2. **Stage 1 (High-Confidence Matching)**: High-score detections (`conf >= track_high_thresh`) are matched to confirmed active and lost tracks using IoU cost (`1 - IoU`) plus a class-mismatch affinity penalty (`+0.15`) solved via `scipy.optimize.linear_sum_assignment`.
+2. **Stage 1 (High-Confidence Matching)**: High-score detections (`conf >= track_high_thresh`) are matched to confirmed active and lost tracks using IoU cost (`1 - IoU`) plus a class-mismatch affinity penalty (`+0.15`, applied only to pairs meeting `min_iou`; ineligible pairs receive a sentinel cost so zero-overlap same-class detections cannot displace overlapping candidates) solved via `scipy.optimize.linear_sum_assignment`.
 3. **Stage 2 (Low-Confidence Recovery)**: Remaining unmatched active tracks are matched against low-score detections (`track_low_thresh <= conf < track_high_thresh`). This preserves track IDs during partial occlusions or motion blur instead of dropping tracks and minting duplicate IDs.
 4. **Track Lifecycle**: Unmatched tracks enter `lost` state and survive for `track_buffer` frames (default 30) via Kalman propagation before retirement. Confirmed tracks keep a bounded `deque(maxlen=max_history)` of center coordinates for smooth trajectory rendering.
 
@@ -251,6 +259,8 @@ pip install torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorc
 pip install -r requirements.txt
 ```
 
+> **Windows Python Path Note:** This project's existing Conda-based `.venv` places the interpreter directly at `.\.venv\python.exe` (not `.\.venv\Scripts\python.exe`). If typing `python` opens or errors on the Microsoft Store alias (`WindowsApps\python.exe`), invoke `.\.venv\python.exe` directly — no global `PATH` edits are required. (If you instead create a standard `venv` using Option B above, use `.\.venv\Scripts\Activate.ps1` or `.\.venv\Scripts\python.exe`.) Always install the CUDA PyTorch wheels **before** `requirements.txt`.
+
 ### Pre-Download Weights for Offline Use (Optional, One-Time)
 
 ```powershell
@@ -298,13 +308,20 @@ Then open **http://localhost:8501** in your browser.
 
 ## 15. Testing Instructions
 
-Run the full automated test suite (21 unit & integration tests):
+Run the full automated test suite (118 unit & integration tests):
 
 ```powershell
 .\.venv\python.exe -m pytest -v tests/
 ```
 
+*Note: Run the full suite from a standard PowerShell terminal (outside restricted sandboxes) so PyTorch/CUDA threads shut down cleanly after `test_detector_cuda_gpu_fp16_execution` (verified: `118 passed in 5.78s`).*
+
 What is validated automatically:
+- **`tests/test_config_and_analytics.py`**: `DetectionConfig.selected_class_ids` filtering/deduplication, `.env` parsing helpers with invalid fallbacks, `AppConfig.to_dict()` serialization, `TrackSummary` speed & 35% dominant-direction threshold, and `AnalyticsEngine` distributions, DataFrames, and CSV exports.
+- **`tests/test_counting_regression.py`**: Line-touch bounce-back (`A -> line -> A`), delayed completion on genuine crossings (`A -> line -> B`, `B -> line -> A`), diagonal crossings, endpoint bounds, collinear sliding, repeated touch attempts, and direction filtering.
+- **`tests/test_performance.py`**: Device resolution (`auto`/`cuda`/`cpu`), hardware capabilities consistency, runtime memory stats, safe GPU cache clear, and `FPSCounter` lifecycle.
+- **`tests/test_phase1b_regressions.py`**: Counting-line geometry update invalidation, resolution resets & track pruning, `ManagedVideoReader` frame-accurate seeking & cleanup, `_SafeVideoWriter` error guards, live-session state stability across overlay toggles, resource cleanup registry, direction label/arrow consistency & `diagonal_sector_deg`, frame-based stale pruning & short/long gap handling, `TrackingConfig` validation & respected `track_high_thresh`, bounded analytics memory, class voting, tentative track grace, Joseph-form Kalman stability, and model filename traversal guard.
+- **`tests/test_security.py`**: Upload extension allowlist validation (including `None` vs explicitly empty allowlists and unexpected inputs), UUID-based path confinement against traversal attacks, collision-resistant upload identity, safe temporary-directory cleanup guards, display-name sanitization, and HTML escaping across header, KPI card, and activity-item builders.
 - **`tests/test_direction.py`**: All 8 movement directions (`Right`, `Left`, `Up`, `Down`, `Upper-Left`, `Upper-Right`, `Lower-Left`, `Lower-Right`) on synthetic coordinate sequences, stationary classification under bounding-box jitter, single-frame spike rejection, and moving-to-stationary transitions.
 - **`tests/test_tracker.py`**: Simultaneous multi-object tracking, tracking ID stability, multi-frame temporary occlusion recovery, ByteTrack Stage-2 low-confidence association, and bounded trajectory history.
 - **`tests/test_counting.py`**: Horizontal & vertical line crossings (`A->B` and `B->A`), directional filtering, and duplicate counting prevention during line-boundary oscillation.

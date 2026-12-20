@@ -72,12 +72,15 @@ class _TrackMotionMemory:
     smoothed_points: Deque[Tuple[float, float]] = field(default_factory=deque)
     candidate_history: Deque[str] = field(default_factory=deque)
     committed_label: str = STATIONARY
+    committed_angle_deg: float = 0.0
+    committed_dx: float = 0.0
+    committed_dy: float = 0.0
     is_moving: bool = False
     last_state: DirectionState = field(default_factory=DirectionState)
-    last_seen_step: int = 0
+    last_seen_frame: int = 0
 
 
-def classify_angle_to_direction(angle_deg: float) -> str:
+def classify_angle_to_direction(angle_deg: float, diagonal_sector_deg: float = 45.0) -> str:
     """Map an image-space movement angle in degrees (-180..180] to one of 8 directions.
 
     Image coordinate convention:
@@ -85,23 +88,33 @@ def classify_angle_to_direction(angle_deg: float) -> str:
         +y -> Down (+90 deg)
         -x -> Left (+180 / -180 deg)
         -y -> Up (-90 deg)
-    """
-    # Normalize angle to [-180, 180)
-    angle = ((angle_deg + 180.0) % 360.0) - 180.0
 
-    if -22.5 <= angle < 22.5:
+    ``diagonal_sector_deg`` controls the angular width of each diagonal sector (clamped to
+    ``[10, 80]`` degrees); default ``45.0`` produces eight uniform 45-degree sectors.
+    """
+    diag_w = min(80.0, max(10.0, float(diagonal_sector_deg)))
+    cardinal_half = 0.5 * (90.0 - diag_w)
+    right_hi = cardinal_half
+    lower_right_hi = cardinal_half + diag_w
+    down_hi = 180.0 - lower_right_hi
+    lower_left_hi = 180.0 - cardinal_half
+
+    # Normalize angle to [-180, 180)
+    angle = ((float(angle_deg) + 180.0) % 360.0) - 180.0
+
+    if -right_hi <= angle < right_hi:
         return MOVING_RIGHT
-    if 22.5 <= angle < 67.5:
+    if right_hi <= angle < lower_right_hi:
         return MOVING_LOWER_RIGHT
-    if 67.5 <= angle < 112.5:
+    if lower_right_hi <= angle < down_hi:
         return MOVING_DOWN
-    if 112.5 <= angle < 157.5:
+    if down_hi <= angle < lower_left_hi:
         return MOVING_LOWER_LEFT
-    if angle >= 157.5 or angle < -157.5:
+    if angle >= lower_left_hi or angle < -lower_left_hi:
         return MOVING_LEFT
-    if -157.5 <= angle < -112.5:
+    if -lower_left_hi <= angle < -down_hi:
         return MOVING_UPPER_LEFT
-    if -112.5 <= angle < -67.5:
+    if -down_hi <= angle < -lower_right_hi:
         return MOVING_UP
     return MOVING_UPPER_RIGHT
 
@@ -128,37 +141,71 @@ class DirectionEstimator:
         self.config = config or DirectionConfig()
         self._memory: Dict[int, _TrackMotionMemory] = {}
         self._step: int = 0
+        self._frame_index: int = 0
 
     def reset(self) -> None:
         self._memory.clear()
         self._step = 0
+        self._frame_index = 0
 
     def update_config(self, config: DirectionConfig) -> None:
         self.config = config
 
-    def update(self, track_id: int, center: Tuple[float, float]) -> DirectionState:
-        """Feed the latest center coordinate (cx, cy) for a track and return its DirectionState."""
-        self._step += 1
-        cx, cy = float(center[0]), float(center[1])
+    def _max_gap_before_reset(self) -> int:
+        """Frame gap above which a reappearing track resets motion history instead of jumping."""
+        return max(10, int(self.config.window_size) * 2)
 
+    def _new_memory(self, cx: float, cy: float, current_frame: int) -> _TrackMotionMemory:
+        buf_len = max(2, int(self.config.window_size) + 1)
+        mem = _TrackMotionMemory(
+            smoothed_points=deque(maxlen=buf_len),
+            candidate_history=deque(maxlen=max(1, int(self.config.smoothing_frames))),
+            last_seen_frame=current_frame,
+        )
+        mem.smoothed_points.append((cx, cy))
+        mem.last_state = DirectionState(label=STATIONARY, smoothed_center=(cx, cy))
+        return mem
+
+    def update(
+        self,
+        track_id: int,
+        center: Tuple[float, float],
+        frame_index: Optional[int] = None,
+    ) -> DirectionState:
+        """Feed the latest center coordinate (cx, cy) for a track and return its DirectionState.
+
+        Passing ``frame_index`` enables accurate frame-based gap resets and stale pruning in
+        multi-object scenes. When omitted, an internal per-call counter is used for backward
+        compatibility with single-track synthetic evaluation.
+        """
+        if frame_index is not None:
+            current_frame = int(frame_index)
+            if current_frame > self._frame_index:
+                self._frame_index = current_frame
+        else:
+            self._step += 1
+            current_frame = self._step
+
+        cx, cy = float(center[0]), float(center[1])
         mem = self._memory.get(track_id)
         if mem is None:
-            buf_len = max(2, self.config.window_size + 1)
-            mem = _TrackMotionMemory(
-                smoothed_points=deque(maxlen=buf_len),
-                candidate_history=deque(maxlen=max(1, self.config.smoothing_frames)),
-            )
-            mem.smoothed_points.append((cx, cy))
-            mem.last_state = DirectionState(label=STATIONARY, smoothed_center=(cx, cy))
-            mem.last_seen_step = self._step
+            mem = self._new_memory(cx, cy, current_frame)
+            self._memory[track_id] = mem
+            return mem.last_state
+
+        # Reset motion history cleanly after a long tracking gap so a reappearing object
+        # does not produce a spurious displacement jump across the hidden interval.
+        gap = current_frame - mem.last_seen_frame
+        if frame_index is not None and gap > self._max_gap_before_reset():
+            mem = self._new_memory(cx, cy, current_frame)
             self._memory[track_id] = mem
             return mem.last_state
 
         # Ensure deque lengths stay synchronized if config changed at runtime
-        desired_pts = max(2, self.config.window_size + 1)
+        desired_pts = max(2, int(self.config.window_size) + 1)
         if mem.smoothed_points.maxlen != desired_pts:
             mem.smoothed_points = deque(mem.smoothed_points, maxlen=desired_pts)
-        desired_votes = max(1, self.config.smoothing_frames)
+        desired_votes = max(1, int(self.config.smoothing_frames))
         if mem.candidate_history.maxlen != desired_votes:
             mem.candidate_history = deque(mem.candidate_history, maxlen=desired_votes)
 
@@ -168,7 +215,7 @@ class DirectionEstimator:
         sx = alpha * cx + (1.0 - alpha) * prev_sx
         sy = alpha * cy + (1.0 - alpha) * prev_sy
         mem.smoothed_points.append((sx, sy))
-        mem.last_seen_step = self._step
+        mem.last_seen_frame = current_frame
 
         # 2. Compute windowed displacement across the smoothed trajectory
         ref_x, ref_y = mem.smoothed_points[0]
@@ -182,7 +229,7 @@ class DirectionEstimator:
         enter_thresh = float(self.config.min_displacement_px)
         exit_thresh = min(enter_thresh, float(self.config.stationary_hysteresis_px))
         # Scale threshold slightly when the trajectory window is still warming up
-        warmup_ratio = min(1.0, steps / max(1, self.config.window_size))
+        warmup_ratio = min(1.0, steps / max(1, int(self.config.window_size)))
         eff_enter = max(1.0, enter_thresh * warmup_ratio)
         eff_exit = max(0.5, exit_thresh * warmup_ratio)
 
@@ -191,9 +238,10 @@ class DirectionEstimator:
         else:
             currently_moving = displacement >= eff_enter
 
+        sector_deg = float(self.config.diagonal_sector_deg)
         if currently_moving:
             angle_deg = math.degrees(math.atan2(dy, dx))
-            candidate = classify_angle_to_direction(angle_deg)
+            candidate = classify_angle_to_direction(angle_deg, diagonal_sector_deg=sector_deg)
         else:
             angle_deg = 0.0
             candidate = STATIONARY
@@ -207,19 +255,36 @@ class DirectionEstimator:
         ):
             mem.committed_label = candidate
             mem.is_moving = candidate != STATIONARY
+            if mem.is_moving:
+                mem.committed_angle_deg = angle_deg
+                mem.committed_dx = dx
+                mem.committed_dy = dy
+            else:
+                mem.committed_angle_deg = 0.0
+                mem.committed_dx = 0.0
+                mem.committed_dy = 0.0
         elif mem.committed_label == STATIONARY and candidate != STATIONARY and required_votes == 1:
             mem.committed_label = candidate
             mem.is_moving = True
+            mem.committed_angle_deg = angle_deg
+            mem.committed_dx = dx
+            mem.committed_dy = dy
+        elif mem.is_moving and currently_moving and candidate == mem.committed_label:
+            # Live vector stays aligned with the active committed sector
+            mem.committed_angle_deg = angle_deg
+            mem.committed_dx = dx
+            mem.committed_dy = dy
+        # Otherwise, hold the last committed (angle_deg, dx, dy) vector during transient voting
+        # so the rendered arrow never contradicts the displayed direction label.
 
-        # Keep vector aligned with committed state (zero out vector if committed Stationary)
         is_moving = mem.committed_label != STATIONARY
         state = DirectionState(
             label=mem.committed_label,
-            angle_deg=angle_deg if is_moving else 0.0,
+            angle_deg=round(mem.committed_angle_deg, 2) if is_moving else 0.0,
             displacement_px=round(displacement, 2),
             speed_px_per_frame=round(speed, 2),
-            dx=round(dx, 2) if is_moving else 0.0,
-            dy=round(dy, 2) if is_moving else 0.0,
+            dx=round(mem.committed_dx, 2) if is_moving else 0.0,
+            dy=round(mem.committed_dy, 2) if is_moving else 0.0,
             is_moving=is_moving,
             smoothed_center=(sx, sy),
         )
@@ -237,13 +302,42 @@ class DirectionEstimator:
             results.append(self.update(track_id=track_id, center=pt))
         return results
 
-    def prune_stale(self, active_track_ids: Iterable[int], max_idle_steps: int = 600) -> None:
-        """Remove memory for long-expired tracks to keep memory bounded."""
+    def prune_stale(
+        self,
+        active_track_ids: Iterable[int],
+        max_idle_frames: Optional[int] = None,
+        current_frame: Optional[int] = None,
+        max_idle_steps: Optional[int] = None,
+    ) -> int:
+        """Remove memory for long-expired tracks using frame age (never per-track update count).
+
+        Returns the number of pruned track entries.
+        """
+        if max_idle_frames is not None:
+            idle_limit = int(max_idle_frames)
+        elif max_idle_steps is not None:
+            idle_limit = int(max_idle_steps)
+        else:
+            idle_limit = 180
+
+        if current_frame is not None:
+            ref_frame = int(current_frame)
+        elif self._frame_index > 0:
+            ref_frame = self._frame_index
+        else:
+            ref_frame = self._step
+
         active_set = set(active_track_ids)
         stale_ids = [
             tid
             for tid, mem in self._memory.items()
-            if tid not in active_set and (self._step - mem.last_seen_step) > max_idle_steps
+            if tid not in active_set and (ref_frame - mem.last_seen_frame) > idle_limit
         ]
         for tid in stale_ids:
             del self._memory[tid]
+        return len(stale_ids)
+
+    @property
+    def tracked_memory_count(self) -> int:
+        """Number of track motion histories currently retained in memory."""
+        return len(self._memory)

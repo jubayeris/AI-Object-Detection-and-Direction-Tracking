@@ -221,6 +221,35 @@ class TrackingConfig:
     track_buffer: int = 30  # Frames to retain lost tracks before removal
     min_hits: int = 2  # Consecutive detections before confirming a track
     max_history: int = 45  # Number of historical center points stored per track
+    tentative_buffer: int = 2  # Grace frames to keep unconfirmed tracks alive across flicker
+
+    def validate(self) -> None:
+        """Validate tracking thresholds and lifecycle parameters."""
+        if not (0.0 <= self.track_low_thresh <= 1.0):
+            raise ValueError(f"track_low_thresh must be in [0, 1], got {self.track_low_thresh}")
+        if not (0.0 <= self.track_high_thresh <= 1.0):
+            raise ValueError(f"track_high_thresh must be in [0, 1], got {self.track_high_thresh}")
+        if self.track_low_thresh >= self.track_high_thresh:
+            raise ValueError(
+                f"track_low_thresh ({self.track_low_thresh}) must be less than "
+                f"track_high_thresh ({self.track_high_thresh})."
+            )
+        if not (0.0 <= self.new_track_thresh <= 1.0):
+            raise ValueError(f"new_track_thresh must be in [0, 1], got {self.new_track_thresh}")
+        if not (0.0 < self.match_thresh <= 1.0):
+            raise ValueError(f"match_thresh must be in (0, 1], got {self.match_thresh}")
+        if not (0.0 < self.second_match_thresh <= 1.0):
+            raise ValueError(
+                f"second_match_thresh must be in (0, 1], got {self.second_match_thresh}"
+            )
+        if self.track_buffer < 0:
+            raise ValueError(f"track_buffer must be >= 0, got {self.track_buffer}")
+        if self.min_hits < 1:
+            raise ValueError(f"min_hits must be >= 1, got {self.min_hits}")
+        if self.max_history < 1:
+            raise ValueError(f"max_history must be >= 1, got {self.max_history}")
+        if self.tentative_buffer < 0:
+            raise ValueError(f"tentative_buffer must be >= 0, got {self.tentative_buffer}")
 
 
 @dataclass
